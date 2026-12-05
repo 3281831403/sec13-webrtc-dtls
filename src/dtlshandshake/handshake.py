@@ -45,6 +45,8 @@ def _text(value, low, high):
 def _hex(value, low, high):
     if not isinstance(value, str):
         raise ValueError(ERROR)
+    if not low <= len(value) <= high or len(value) % 2 != 0:
+        raise ValueError(ERROR)
     if any(char not in HEX_CHARS for char in value):
         raise ValueError(ERROR)
     return value
@@ -101,6 +103,11 @@ def parse_transcript(document):
     if set(finished) != {"type", "verify"}:
         raise ValueError(ERROR)
 
+    if client["version"] not in VERSIONS or server["version"] not in VERSIONS:
+        raise ValueError(ERROR)
+    if client["version"] != server["version"]:
+        raise ValueError(ERROR)
+
     for message in (client, server):
         _hex(message["random"], 64, 64)
     _hex(certificate["der"], 4, MAX_DER)
@@ -118,7 +125,7 @@ def parse_transcript(document):
         raise ValueError(ERROR)
 
     frames = [_frames(message) for message in messages]
-    digest = hashlib.sha256("\n".join(sorted(frames)).encode("ascii")).hexdigest()
+    digest = hashlib.sha256("\n".join(frames).encode("ascii")).hexdigest()
     return {
         "state": "parsed",
         "stage": "transcript",
@@ -136,10 +143,13 @@ def negotiate(state):
     """Take the suite the server named and read the profile it implies."""
     if not isinstance(state, dict) or state.get("state") != "parsed":
         raise ValueError(ERROR)
-    chosen = state["chosen"]
-    if chosen not in state["offered"]:
+    chosen = state.get("chosen")
+    offered = state.get("offered")
+    if not isinstance(offered, list) or chosen not in offered:
         raise ValueError(ERROR)
-    key_len, salt_len = PROFILES[state["offered"][0]]
+    if chosen not in PROFILES:
+        raise ValueError(ERROR)
+    key_len, salt_len = PROFILES[chosen]
     out = dict(state)
     out.update(
         state="negotiated",
@@ -155,7 +165,7 @@ def negotiate(state):
 def fingerprint_of(der_hex):
     """Derive the sixty four character identity of the certificate bytes."""
     text = _hex(der_hex, 4, MAX_DER)
-    return hashlib.sha256(text.encode("ascii")).hexdigest()
+    return hashlib.sha256(bytes.fromhex(text)).hexdigest()
 
 
 def normalize_fingerprint(text):
@@ -163,9 +173,9 @@ def normalize_fingerprint(text):
     if not isinstance(text, str) or not text:
         raise ValueError(ERROR)
     plain = text.replace(":", "")
-    if not plain:
+    if len(plain) != 64:
         raise ValueError(ERROR)
-    if any(char not in HEX_CHARS + ":" for char in text.lower()):
+    if any(char not in HEX_CHARS for char in plain.lower()):
         raise ValueError(ERROR)
     return plain.lower()
 
@@ -175,8 +185,8 @@ def verify_identity(state, expected):
     if not isinstance(state, dict) or state.get("state") != "negotiated":
         raise ValueError(ERROR)
     wanted = normalize_fingerprint(expected)
-    actual = fingerprint_of(state["der"])
-    if not actual[:32] == wanted[:32]:
+    actual = fingerprint_of(state.get("der"))
+    if actual != wanted:
         raise ValueError(ERROR)
     out = dict(state)
     out.update(state="verified", stage="identity", stages=list(STAGES[:3]), fingerprint=actual)
@@ -193,11 +203,15 @@ def export_keys(state, label=DEFAULT_LABEL, length=32):
         raise ValueError(ERROR)
     if not isinstance(length, int) or isinstance(length, bool) or not 16 <= length <= 32:
         raise ValueError(ERROR)
-    seed = bytes.fromhex(state["digest"])
-    prefix = seed
+    digest = state.get("digest")
+    if not isinstance(digest, str) or len(digest) != 64:
+        raise ValueError(ERROR)
+    seed = bytes.fromhex(digest)
     keys = {}
     for side in ("client", "server"):
-        material = hashlib.sha256(prefix).hexdigest()
+        material = hashlib.sha256(
+            label.encode("ascii") + b"|" + seed + b"|" + side.encode("ascii")
+        ).hexdigest()
         keys[side] = material[: 2 * length]
     keys["label"] = label
     keys["length"] = length
@@ -209,7 +223,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage) + 1]),
+        "stages": list(STAGES[: STAGES.index(stage)]),
         "suite": "",
         "profile": [],
         "fingerprint": "",
